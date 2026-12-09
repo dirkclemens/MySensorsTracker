@@ -79,7 +79,8 @@ class OTAFirmwareManager:
         self.requested_nodes = {}  # node_id -> (fw_type, fw_ver)
         self.unstarted_nodes = {}  # node_id -> (fw_type, fw_ver)
         self.started_nodes = {}   # node_id -> (fw_type, fw_ver)
-        
+        self.progress = {}        # node_id -> zuletzt angeforderter Block (Diagnose)
+
     def load_firmware(self, fw_type, fw_ver, fw_path):
         """Load firmware from hex file.
         
@@ -123,7 +124,16 @@ class OTAFirmwareManager:
         if (fw_type, fw_ver) in self.firmware_store:
             del self.firmware_store[(fw_type, fw_ver)]
             _LOGGER.info("Deleted firmware type %s version %s", fw_type, fw_ver)
-        
+
+        # Zuweisungen auf die gelöschte Firmware aufheben. Sonst bekommt ein Node
+        # bei jedem Heartbeat einen Reboot, ohne dass es etwas zu laden gibt.
+        for nodes in (self.requested_nodes, self.unstarted_nodes, self.started_nodes):
+            for node_id in [n for n, fw in nodes.items() if fw == (fw_type, fw_ver)]:
+                del nodes[node_id]
+                self.progress.pop(node_id, None)
+                _LOGGER.info("Node %d: Zuweisung auf gelöschte Firmware %s/%s aufgehoben",
+                             node_id, fw_type, fw_ver)
+
     def request_update(self, node_id, fw_type, fw_ver):
         """Request firmware update for a node.
         
@@ -174,23 +184,32 @@ class OTAFirmwareManager:
         _LOGGER.debug("Node %d firmware config request: type %s ver %s blocks %d CRC %04X bootloader %s",
                      node_id, req_fw_type, req_fw_ver, req_blocks, req_crc, bloader_ver)
         
-        # Get firmware for this node
-        fw_id = (self.requested_nodes.get(node_id) or 
-                self.unstarted_nodes.get(node_id))
-        
+        # Get firmware for this node.
+        # started_nodes gehört dazu: Bricht eine Übertragung ab (Funkverlust), startet
+        # der Bootloader neu und fragt erneut die Konfiguration an. Ohne Antwort gibt
+        # er auf und startet die alte Firmware; das Update wäre verloren.
+        fw_id = (self.requested_nodes.get(node_id) or
+                self.unstarted_nodes.get(node_id) or
+                self.started_nodes.get(node_id))
+
         if fw_id is None:
             _LOGGER.debug("Node %d not scheduled for firmware update", node_id)
             return None
-            
+
         fw_type, fw_ver = fw_id
         fware = self.firmware_store.get((fw_type, fw_ver))
-        
+
         if fware is None:
             _LOGGER.error("No firmware type %s version %s found", fw_type, fw_ver)
             return None
-            
-        # Move to unstarted if was in requested
+
+        if node_id in self.started_nodes:
+            _LOGGER.warning("Node %d: Übertragung bei Block %s abgebrochen, Bootloader fragt neu an",
+                            node_id, self.progress.get(node_id))
+
+        # Move to unstarted if was in requested or started
         self.requested_nodes.pop(node_id, None)
+        self.started_nodes.pop(node_id, None)
         self.unstarted_nodes[node_id] = (fw_type, fw_ver)
         
         _LOGGER.info("Node %d updating from type %s ver %s to type %s ver %s",
@@ -236,6 +255,7 @@ class OTAFirmwareManager:
         # Move to started
         self.unstarted_nodes.pop(node_id, None)
         self.started_nodes[node_id] = (fw_type, fw_ver)
+        self.progress[node_id] = req_block
         
         # Get block data
         start = req_block * FIRMWARE_BLOCK_SIZE

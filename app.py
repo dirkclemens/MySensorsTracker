@@ -745,6 +745,9 @@ def on_internal_message( nid, cid, typ, val ):
         if ota_manager and nid in ota_manager.started_nodes:
             applog.info(f"OTA: Node {nid} hat sich neu präsentiert, entferne aus started_nodes.")
             ota_manager.started_nodes.pop(nid, None)
+            last_block = ota_manager.progress.pop(nid, None)
+            if last_block not in (None, 0):
+                applog.warning(f"OTA: Node {nid} läuft wieder, Übertragung endete bei Block {last_block} (unvollständig, alte Firmware?)")
     #  my/2/stat/123/255/3/0/12 $ Rev: 826 $ 11:34:24
     #  or
     #  my/2/stat/199/255/3/0/12 586
@@ -765,6 +768,9 @@ def on_internal_message( nid, cid, typ, val ):
         if ota_manager and nid in ota_manager.started_nodes:
             applog.info(f"OTA: Node {nid} hat neue Sketch-Version gemeldet, entferne aus started_nodes.")
             ota_manager.started_nodes.pop(nid, None)
+            last_block = ota_manager.progress.pop(nid, None)
+            if last_block not in (None, 0):
+                applog.warning(f"OTA: Node {nid} läuft wieder, Übertragung endete bei Block {last_block} (unvollständig, alte Firmware?)")
     elif (cid==255 and typ==mysensors.Internal.I_BATTERY_LEVEL):
         on_node_value_message( nid, int(mysensors.Values.V_PERCENTAGE), val)
         # Push battery update to SSE queue
@@ -921,7 +927,8 @@ def process_gateway_message(line):
         isnew = (last_message != line) or ((now - last_time) > 1)
         last_message = line
         last_time = now
-        if not isnew:
+        # OTA: wiederholte Blockanfragen (C_STREAM) immer beantworten
+        if not isnew and line.split(';')[2:3] != [str(mysensors.Commands.C_STREAM)]:
             return
 
         parts = line.split(';')
@@ -968,7 +975,10 @@ def process_mqtt_message(topic, payload):
         last_mqtt_topic = route
         last_mqtt_payload = payload
         last_time = now
-        if not isnew:
+        # OTA: Eine wiederholte Blockanfrage (C_STREAM) bedeutet, dass die Antwort
+        # verloren ging. Sie muss erneut beantwortet werden, sonst bleibt der
+        # Bootloader hängen.
+        if not isnew and path[2] != str(mysensors.Commands.C_STREAM):
             return
 
         last_seen_gateway = gateway_id
@@ -1297,11 +1307,11 @@ def ota_delete(fw_type, fw_ver):
         fw = Firmware.get((Firmware.fw_type == fw_type) & (Firmware.fw_ver == fw_ver))
         fw.delete_instance()
         
-        flash(f'Firmware {fw_type}/{fw_ver} wurde gelöscht', 'success')
+        flask.flash(f'Firmware {fw_type}/{fw_ver} wurde gelöscht', 'success')
     except Firmware.DoesNotExist:
-        flash(f'Firmware {fw_type}/{fw_ver} nicht gefunden', 'error')
+        flask.flash(f'Firmware {fw_type}/{fw_ver} nicht gefunden', 'error')
     except Exception as e:
-        flash(f'Fehler beim Löschen der Firmware: {str(e)}', 'error')
+        flask.flash(f'Fehler beim Löschen der Firmware: {str(e)}', 'error')
     
     return redirect('/ota')
 
