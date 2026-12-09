@@ -26,47 +26,7 @@
   {% endif %}
 {% endwith %}
 
-<h2><i class="bi bi-file-earmark-code"></i> Loaded Firmware</h2>
-<div class="table-responsive">
-<table class="table table-hover table-striped">
-    <thead class="table-dark">
-        <tr>
-            <th class="text-center">Type</th>
-            <th class="text-center">Version</th>
-            <th class="text-center">Blocks</th>
-            <th>CRC</th>
-            <th>Filename</th>
-            <th>Uploaded</th>
-            <th>Actions</th>
-        </tr>
-    </thead>
-    <tbody>
-        {% if firmware_list %}
-            {% for fw_type, fw_ver, blocks, crc, filename, uploaded in firmware_list %}
-            <tr>
-                <td class="text-center">{{ fw_type }}</td>
-                <td class="text-center">{{ fw_ver }}</td>
-                <td class="text-center">{{ blocks }}</td>
-                <td><code>{{ "%04X"|format(crc) }}</code></td>
-                <td>{{ filename }}</td>
-                <td>{{ uploaded.strftime('%Y-%m-%d %H:%M') if uploaded else '-' }}</td>
-                <td>
-                    <form action="/ota/delete/{{ fw_type }}/{{ fw_ver }}" method="post" class="d-inline" onsubmit="return confirm('Firmware {{ fw_type }}/{{ fw_ver }} wirklich löschen?');">
-                        <button type="submit" class="btn btn-sm btn-danger"><i class="bi bi-trash"></i> Löschen</button>
-                    </form>
-                </td>
-            </tr>
-            {% endfor %}
-        {% else %}
-            <tr>
-                <td colspan="7" class="text-center text-muted">No firmware loaded</td>
-            </tr>
-        {% endif %}
-    </tbody>
-</table>
-</div>
-
-<h2 class="mt-4"><i class="bi bi-upload"></i> Upload New Firmware</h2>
+<h2><i class="bi bi-upload"></i> Upload New Firmware</h2>
 <div class="card mb-4">
     <div class="card-body">
         <form action="{{ url_for('ota_upload') }}" method="post" enctype="multipart/form-data">
@@ -145,6 +105,46 @@
             </td>
         </tr>
         {% endfor %}
+    </tbody>
+</table>
+</div>
+
+<h2 class="mt-4"><i class="bi bi-file-earmark-code"></i> Loaded Firmware</h2>
+<div class="table-responsive">
+<table class="table table-hover table-striped">
+    <thead class="table-dark">
+        <tr>
+            <th class="text-center">Type</th>
+            <th class="text-center">Version</th>
+            <th class="text-center">Blocks</th>
+            <th>CRC</th>
+            <th>Filename</th>
+            <th>Uploaded</th>
+            <th>Actions</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% if firmware_list %}
+            {% for fw_type, fw_ver, blocks, crc, filename, uploaded in firmware_list %}
+            <tr>
+                <td class="text-center">{{ fw_type }}</td>
+                <td class="text-center">{{ fw_ver }}</td>
+                <td class="text-center">{{ blocks }}</td>
+                <td><code>{{ "%04X"|format(crc) }}</code></td>
+                <td>{{ filename }}</td>
+                <td>{{ uploaded.strftime('%Y-%m-%d %H:%M') if uploaded else '-' }}</td>
+                <td>
+                    <form action="/ota/delete/{{ fw_type }}/{{ fw_ver }}" method="post" class="d-inline" onsubmit="return confirm('Firmware {{ fw_type }}/{{ fw_ver }} wirklich löschen?');">
+                        <button type="submit" class="btn btn-sm btn-danger"><i class="bi bi-trash"></i> Löschen</button>
+                    </form>
+                </td>
+            </tr>
+            {% endfor %}
+        {% else %}
+            <tr>
+                <td colspan="7" class="text-center text-muted">No firmware loaded</td>
+            </tr>
+        {% endif %}
     </tbody>
 </table>
 </div>
