@@ -89,6 +89,7 @@
             <label class="form-label">Vorlagen:</label>
             <div class="btn-group btn-group-sm" role="group">
               <button type="button" class="btn btn-outline-secondary" onclick="setTemplate('reboot')">Reboot</button>
+              <button type="button" class="btn btn-outline-secondary" onclick="setTemplate('time')">Time</button>
               <button type="button" class="btn btn-outline-secondary" onclick="setTemplate('presentation')">Presentation</button>
               <button type="button" class="btn btn-outline-secondary" onclick="setTemplate('discover')">Discover</button>
               <button type="button" class="btn btn-outline-secondary" onclick="setTemplate('heartbeat')">Heartbeat</button>
@@ -178,6 +179,14 @@
 // Templates for common messages
 const templates = {
     reboot: { node: 255, child: 255, cmd: 3, ack: 0, type: 13, payload: '' },
+    time: {
+        node: 255,
+        child: 255,
+        cmd: 3,
+        ack: 0,
+        type: 1,
+        payload: () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 1000)
+    },
     presentation: { node: 255, child: 255, cmd: 3, ack: 0, type: 19, payload: '' },
     discover: { node: 255, child: 255, cmd: 3, ack: 0, type: 20, payload: '' },
     heartbeat: { node: 255, child: 255, cmd: 3, ack: 0, type: 18, payload: '' },
@@ -193,7 +202,7 @@ function setTemplate(name) {
     document.getElementById('command').value = tmpl.cmd;
     document.getElementById('ack').value = tmpl.ack;
     document.getElementById('msgType').value = tmpl.type;
-    document.getElementById('payload').value = tmpl.payload;
+    document.getElementById('payload').value = typeof tmpl.payload === 'function' ? tmpl.payload() : tmpl.payload;
     
     updatePreview();
 }

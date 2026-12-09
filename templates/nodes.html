@@ -51,10 +51,21 @@
 {% endwith %}
 
 {{ pagecontrols() }}
+<div class="d-flex justify-content-end mb-2">
+  <button type="submit" class="btn btn-danger btn-sm" id="deleteSelectedNodesBtn" form="deleteSelectedNodesForm" disabled>
+    <i class="bi bi-trash"></i> Delete selected nodes
+  </button>
+</div>
+<form action="{{ url_for('delete_selected_nodes') }}" method="post" id="deleteSelectedNodesForm" class="d-none">
+  <div id="selectedNodesHiddenInputs"></div>
+</form>
 <div class="table-responsive">
 <table class="table table-hover table-striped">
   <thead class="table-dark">
   <tr>
+   <th class="text-center" style="width: 3rem;">
+     <input class="form-check-input" type="checkbox" id="selectAllNodes" title="Select all nodes on this page">
+   </th>
    <th class="text-center"><a href="{{ url_for(request.endpoint,sort='nid') }}" class="text-white text-decoration-none">Node</a></th>
    <th>Sketch</th>
    <th>Location</th>
@@ -74,8 +85,11 @@
 {% for entry in object_list %}
 <tr>
   <td class="text-center">
+    <input class="form-check-input node-select-checkbox" type="checkbox" value="{{ entry.nid }}" aria-label="Select node {{ entry.nid }}">
+  </td>
+  <td class="text-center">
     <div class="dropdown">
-      <button class="btn btn-link dropdown-toggle p-0" type="button" data-bs-toggle="dropdown">
+      <button class="btn btn-link dropdown-toggle p-0" type="button" data-bs-toggle="dropdown" data-node-id="{{ entry.nid }}">
         {{ entry.nid }}
       </button>
       <ul class="dropdown-menu">
@@ -137,6 +151,71 @@ document.addEventListener('DOMContentLoaded', function() {
     const liveStatus = document.getElementById('liveStatus');
     const toggleButton = document.getElementById('toggleLive');
     const tableBody = document.getElementById('nodeTableBody');
+    const selectAllNodesCheckbox = document.getElementById('selectAllNodes');
+    const deleteSelectedNodesBtn = document.getElementById('deleteSelectedNodesBtn');
+    const deleteSelectedNodesForm = document.getElementById('deleteSelectedNodesForm');
+    const selectedNodesHiddenInputs = document.getElementById('selectedNodesHiddenInputs');
+
+    function getNodeCheckboxes() {
+        return tableBody.querySelectorAll('.node-select-checkbox');
+    }
+
+    function updateDeleteSelectedButtonState() {
+        const hasSelection = tableBody.querySelector('.node-select-checkbox:checked') !== null;
+        deleteSelectedNodesBtn.disabled = !hasSelection;
+    }
+
+    function updateSelectAllState() {
+        const checkboxes = getNodeCheckboxes();
+        if (!checkboxes.length) {
+            selectAllNodesCheckbox.checked = false;
+            selectAllNodesCheckbox.indeterminate = false;
+            return;
+        }
+
+        const selectedCount = tableBody.querySelectorAll('.node-select-checkbox:checked').length;
+        selectAllNodesCheckbox.checked = selectedCount === checkboxes.length;
+        selectAllNodesCheckbox.indeterminate = selectedCount > 0 && selectedCount < checkboxes.length;
+    }
+
+    selectAllNodesCheckbox.addEventListener('change', function() {
+        const checkboxes = getNodeCheckboxes();
+        checkboxes.forEach((checkbox) => {
+            checkbox.checked = selectAllNodesCheckbox.checked;
+        });
+        updateDeleteSelectedButtonState();
+        updateSelectAllState();
+    });
+
+    tableBody.addEventListener('change', function(event) {
+        if (!event.target.classList.contains('node-select-checkbox')) {
+            return;
+        }
+        updateDeleteSelectedButtonState();
+        updateSelectAllState();
+    });
+
+    deleteSelectedNodesForm.addEventListener('submit', function(event) {
+        const checkedNodes = tableBody.querySelectorAll('.node-select-checkbox:checked');
+        if (!checkedNodes.length) {
+            event.preventDefault();
+            return;
+        }
+
+        if (!confirm('Delete selected nodes and all related data? This action cannot be undone.')) {
+            event.preventDefault();
+            return;
+        }
+
+        selectedNodesHiddenInputs.innerHTML = '';
+        checkedNodes.forEach((checkbox) => {
+            const input = document.createElement('input');
+            input.type = 'hidden';
+            input.name = 'selected_nodes';
+            input.value = checkbox.value;
+            selectedNodesHiddenInputs.appendChild(input);
+        });
+    });
     
     function updateStatus(status, text) {
         liveStatus.className = `badge bg-${status}`;
@@ -184,10 +263,7 @@ document.addEventListener('DOMContentLoaded', function() {
         // Find the row for this node
         const rows = tableBody.querySelectorAll('tr');
         for (let row of rows) {
-            const nidCell = row.querySelector('td:first-child');
-            if (!nidCell) continue;
-            
-            const nidButton = nidCell.querySelector('button');
+            const nidButton = row.querySelector('button[data-node-id]');
             if (!nidButton) continue;
             
             const nid = parseInt(nidButton.textContent.trim());
@@ -197,9 +273,9 @@ document.addEventListener('DOMContentLoaded', function() {
             const cells = row.querySelectorAll('td');
             let updated = false;
             
-            // Update Last seen (column 3, index 3)
+            // Update Last seen (index 4)
             if (nodeData.lastseen) {
-                const lastseenCell = cells[3];
+                const lastseenCell = cells[4];
                 if (lastseenCell) {
                     // Convert format from 'dd.mm.yyyy HH:MM:SS' to 'dd.mm.yyyy HH:MM'
                     const formattedDate = nodeData.lastseen.substring(0, 16);
@@ -210,9 +286,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
             }
             
-            // Update Parent (column 5, index 5)
+            // Update Parent (index 6)
             if (nodeData.parent !== undefined) {
-                const parentCell = cells[5];
+                const parentCell = cells[6];
                 if (parentCell) {
                     parentCell.textContent = nodeData.parent;
                     parentCell.classList.add('animate-fade-in');
@@ -220,9 +296,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
             }
             
-            // Update ARC (column 8, index 8)
+            // Update ARC (index 9)
             if (nodeData.arc !== undefined) {
-                const arcCell = cells[8];
+                const arcCell = cells[9];
                 if (arcCell) {
                     arcCell.textContent = nodeData.arc;
                     arcCell.classList.add('animate-fade-in');
@@ -230,9 +306,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
             }
             
-            // Update Battery Level (column 11, index 11)
+            // Update Battery Level (index 12)
             if (nodeData.bat_level !== undefined) {
-                const batCell = cells[11];
+                const batCell = cells[12];
                 if (batCell) {
                     batCell.textContent = nodeData.bat_level;
                     batCell.classList.add('animate-fade-in');
@@ -259,6 +335,9 @@ document.addEventListener('DOMContentLoaded', function() {
         localStorage.setItem('nodeLiveUpdatesEnabled', isLiveEnabled);
         isLiveEnabled ? connectSSE() : disconnectSSE();
     });
+
+    updateDeleteSelectedButtonState();
+    updateSelectAllState();
     
     if (isLiveEnabled) connectSSE();
     

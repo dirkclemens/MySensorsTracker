@@ -27,12 +27,6 @@
 #   
 # adjust these constants to your environment
 
-WEB_PORT = 5555                        # port for web server
-GATEWAY_HOST = "192.168.2.211"          # MySensors Gateway IP address
-GATEWAY_PORT = 5003                     # MySensors Gateway TCP port
-DATABASE_FILE = 'mysensors.db'
-DB_DIR = '/var/lib/mytracker/'
-
 import sys,re,time,os
 import math, json
 import socket
@@ -52,8 +46,69 @@ from playhouse.migrate import *
 from playhouse.reflection import Introspector
 import wtforms as wtf                   # BSD license
 import atexit
+import paho.mqtt.client as mqtt         # EPL 1.0 or EDPL 1.0
 import mysensors
 import ota_firmware
+
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'gateway_config.json')
+
+DEFAULT_CONFIG = {
+    'web_port': 5555,
+    'database_file': 'mysensors.db',
+    'db_dir': '/var/lib/mytracker/',
+    'gateway_mode': 'ip',
+    'ip_gateway': {
+        'host': '192.168.2.211',
+        'port': 5003,
+    },
+    'mqtt_gateway': {
+        'broker': 'localhost',
+        'port': 1883,
+        'username': '',
+        'password': '',
+        'topic_sub': 'mygateway1-out/#',
+        'topic_pattern': r'([^\/]+)-out\/(.+)',
+        'publish_topic_template': '{gateway}-in',
+        'default_gateway': 'mygateway1',
+    },
+}
+
+
+def load_gateway_config(config_file):
+    config = json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        with open(config_file, 'r', encoding='utf-8') as f:
+            loaded = json.load(f)
+        for key in ('web_port', 'database_file', 'db_dir', 'gateway_mode'):
+            if key in loaded:
+                config[key] = loaded[key]
+        if 'ip_gateway' in loaded and isinstance(loaded['ip_gateway'], dict):
+            config['ip_gateway'].update(loaded['ip_gateway'])
+        if 'mqtt_gateway' in loaded and isinstance(loaded['mqtt_gateway'], dict):
+            config['mqtt_gateway'].update(loaded['mqtt_gateway'])
+    except FileNotFoundError:
+        pass
+    return config
+
+
+APP_CONFIG = load_gateway_config(CONFIG_FILE)
+
+WEB_PORT = int(APP_CONFIG['web_port'])
+DATABASE_FILE = APP_CONFIG['database_file']
+DB_DIR = APP_CONFIG['db_dir']
+GATEWAY_MODE = str(APP_CONFIG['gateway_mode']).strip().lower()
+
+GATEWAY_HOST = APP_CONFIG['ip_gateway']['host']
+GATEWAY_PORT = int(APP_CONFIG['ip_gateway']['port'])
+
+MQTT_BROKER = APP_CONFIG['mqtt_gateway']['broker']
+MQTT_PORT = int(APP_CONFIG['mqtt_gateway']['port'])
+MQTT_USERNAME = APP_CONFIG['mqtt_gateway'].get('username', '')
+MQTT_PASSWORD = APP_CONFIG['mqtt_gateway'].get('password', '')
+MQTT_TOPIC_SUB = APP_CONFIG['mqtt_gateway']['topic_sub']
+MQTT_PATTERN = APP_CONFIG['mqtt_gateway']['topic_pattern']
+MQTT_PUBLISH_TEMPLATE = APP_CONFIG['mqtt_gateway']['publish_topic_template']
+MQTT_DEFAULT_GATEWAY = str(APP_CONFIG['mqtt_gateway']['default_gateway'])
 
 ##############################################################################
 #region Logging
@@ -773,12 +828,80 @@ last_message = ""
 last_time = time.time()
 gateway_socket = None
 gateway_running = False
+mqtt_client = None
+mqtt_connected = False
+last_mqtt_topic = ""
+last_mqtt_payload = ""
+last_seen_gateway = MQTT_DEFAULT_GATEWAY
 ota_manager = None  # OTA Firmware Manager
 message_queue = Queue(maxsize=100)  # Queue for SSE message streaming
 sensor_queue = Queue(maxsize=100)   # Queue for SSE sensor updates
 value_queue = Queue(maxsize=100)    # Queue for SSE value updates (values.html)
 tvalue_queue = Queue(maxsize=100)   # Queue for SSE typed value updates (types.html)
 node_queue = Queue(maxsize=100)     # Queue for SSE node updates (nodes.html)
+
+
+def gateway_mode_string():
+    return "MQTT Gateway" if GATEWAY_MODE == "mqtt" else "IP Gateway"
+
+
+def is_gateway_connected():
+    if GATEWAY_MODE == "mqtt":
+        return mqtt_connected
+    return gateway_socket is not None
+
+
+def handle_decoded_message(nid, cid, cmd, typ, val):
+    add_message(nid, cid, cmd, typ, val)
+
+    # Push message to SSE queue for live updates
+    try:
+        node_obj = None
+        try:
+            node_obj = Node.get(Node.nid == nid)
+        except Exception:
+            node_obj = None
+        message_data = {
+            'nid': nid,
+            'cid': cid,
+            'cmd': cmd,
+            'typ': typ,
+            'payload': val,
+            'received': datetime.now().strftime('%d.%m.%Y %H:%M:%S'),
+            'cmd_name': mysensors.command_names.get(cmd, '?'),
+            'type_name': None,
+            'location': node_obj.location if node_obj and node_obj.location else None
+        }
+        if cmd in [mysensors.Commands.C_REQ, mysensors.Commands.C_SET]:
+            message_data['type_name'] = mysensors.value_names.get(typ, '?')
+        elif cmd == mysensors.Commands.C_PRESENTATION:
+            message_data['type_name'] = mysensors.sensor_names.get(typ, '?')
+        elif cmd == mysensors.Commands.C_INTERNAL:
+            message_data['type_name'] = mysensors.internal_names.get(typ, '?')
+        try:
+            message_queue.put_nowait(message_data)
+        except Exception:
+            pass
+    except Exception as e:
+        applog.debug("Error adding message to SSE queue: %s", str(e))
+
+    if cmd == mysensors.Commands.C_STREAM:
+        response = handle_stream_message(nid, cid, typ, val)
+        if response:
+            send_message_to_gateway(response)
+    elif (cmd == mysensors.Commands.C_SET and cid != 255):
+        on_value_message(nid, cid, typ, val)
+    elif (cmd == mysensors.Commands.C_SET and cid == 255):
+        on_node_value_message(nid, typ, val)
+    elif (cmd == mysensors.Commands.C_PRESENTATION and cid != 255):
+        on_presentation_message(nid, cid, typ, val)
+    elif (cmd == mysensors.Commands.C_PRESENTATION and cid == 255):
+        on_node_presentation_message(nid, typ, val)
+    elif (cmd == mysensors.Commands.C_INTERNAL):
+        on_internal_message(nid, cid, typ, val)
+        if typ == mysensors.Internal.I_HEARTBEAT_RESPONSE or typ == mysensors.Internal.I_POST_SLEEP_NOTIFICATION:
+            if ota_manager and ota_manager.is_reboot_required(nid):
+                send_reboot_request(nid)
 
 def process_gateway_message(line):
     """Process a message from MySensors Gateway
@@ -819,65 +942,49 @@ def process_gateway_message(line):
         if nid == 0 and cid == 255 and cmd == mysensors.Commands.C_INTERNAL and typ == mysensors.Internal.I_VERSION:
             return    
         
-        add_message(nid, cid, cmd, typ, val)
-        
-        # Push message to SSE queue for live updates
-        try:
-            # Node-Objekt für Location holen
-            node_obj = None
-            try:
-                node_obj = Node.get(Node.nid == nid)
-            except Exception:
-                node_obj = None
-            message_data = {
-                'nid': nid,
-                'cid': cid,
-                'cmd': cmd,
-                'typ': typ,
-                'payload': val,
-                'received': datetime.now().strftime('%d.%m.%Y %H:%M:%S'),
-                'cmd_name': mysensors.command_names.get(cmd, '?'),
-                'type_name': None,
-                'location': node_obj.location if node_obj and node_obj.location else None
-            }
-            # Get type name based on command
-            if cmd in [mysensors.Commands.C_REQ, mysensors.Commands.C_SET]:
-                message_data['type_name'] = mysensors.value_names.get(typ, '?')
-            elif cmd == mysensors.Commands.C_PRESENTATION:
-                message_data['type_name'] = mysensors.sensor_names.get(typ, '?')
-            elif cmd == mysensors.Commands.C_INTERNAL:
-                message_data['type_name'] = mysensors.internal_names.get(typ, '?')
-            # Try to add to queue, drop if full
-            try:
-                message_queue.put_nowait(message_data)
-            except:
-                pass  # Queue full, skip this update
-        except Exception as e:
-            applog.debug("Error adding message to SSE queue: %s", str(e))
-
-        # Handle OTA firmware updates (C_STREAM messages)
-        if cmd == mysensors.Commands.C_STREAM:
-            response = handle_stream_message(nid, cid, typ, val)
-            if response:
-                send_message_to_gateway(response)
-        elif (cmd == mysensors.Commands.C_SET and cid != 255):
-            on_value_message(nid, cid, typ, val)
-        elif (cmd == mysensors.Commands.C_SET and cid == 255):
-            on_node_value_message(nid, typ, val)
-        elif (cmd == mysensors.Commands.C_PRESENTATION and cid != 255):
-            on_presentation_message(nid, cid, typ, val)
-        elif (cmd == mysensors.Commands.C_PRESENTATION and cid == 255):
-            on_node_presentation_message(nid, typ, val)
-        elif (cmd == mysensors.Commands.C_INTERNAL):
-            on_internal_message(nid, cid, typ, val)
-            # Check if node needs reboot for OTA
-            if typ == mysensors.Internal.I_HEARTBEAT_RESPONSE or typ == mysensors.Internal.I_POST_SLEEP_NOTIFICATION:
-                if ota_manager and ota_manager.is_reboot_required(nid):
-                    send_reboot_request(nid)
+        handle_decoded_message(nid, cid, cmd, typ, val)
     except Exception as err:
         print("Error: " + str(err))
         sys.exit(1)
         raise
+
+
+def process_mqtt_message(topic, payload):
+    """Process one incoming MQTT message (original tracker style)."""
+    global last_mqtt_topic, last_mqtt_payload, last_time, last_seen_gateway
+    try:
+        m = re.search(MQTT_PATTERN, topic)
+        if m is None:
+            return
+
+        gateway_id = m.group(1)
+        route = m.group(2)
+        path = route.split('/')
+        if len(path) < 5:
+            return
+
+        now = time.time()
+        isnew = (last_mqtt_topic != route) or (last_mqtt_payload != payload) or ((now - last_time) > 1)
+        last_mqtt_topic = route
+        last_mqtt_payload = payload
+        last_time = now
+        if not isnew:
+            return
+
+        last_seen_gateway = gateway_id
+        nid = int(path[0])
+        cid = int(path[1])
+        cmd = int(path[2])
+        typ = int(path[4])
+        val = payload
+
+        if nid == 0 and cid == 255 and cmd == mysensors.Commands.C_INTERNAL and typ == mysensors.Internal.I_VERSION:
+            return
+
+        applog.debug("mqtt gw:%s nid:%d cid:%d cmd:%d typ:%d = '%s'", gateway_id, nid, cid, cmd, typ, val)
+        handle_decoded_message(nid, cid, cmd, typ, val)
+    except Exception as err:
+        applog.error("Error processing MQTT message: %s", str(err), exc_info=True)
 
 #endregion  
 ##############################################################################
@@ -1354,21 +1461,26 @@ def stats_cleanup():
 # Manuelles Reconnect des Gateways
 @app.route('/gateway/reconnect', methods=['POST'])
 def gateway_reconnect():
-    """Manuelles Neuverbinden mit dem MySensors Gateway."""
-    global gateway_socket, gateway_running, applog
+    """Manuelles Neuverbinden mit dem aktiven Gateway."""
+    global gateway_socket, mqtt_client, mqtt_connected, applog
     try:
-        # Verbindung schließen, falls offen
-        if gateway_socket:
-            try:
-                gateway_socket.close()
-            except Exception:
-                pass
-            gateway_socket = None
-        applog.info("Manuelles Reconnect: Gateway-Verbindung wird neu aufgebaut ...")
-        # Der Listener-Thread versucht automatisch neu zu verbinden
-        # Optional: Status-Flag setzen, damit der Thread sofort reagiert
-        # (Hier reicht das Schließen des Sockets, der Thread erkennt das und verbindet neu)
-        flask.flash("Gateway-Verbindung wird neu aufgebaut ...", "info")
+        if GATEWAY_MODE == "mqtt":
+            if mqtt_client:
+                mqtt_client.reconnect()
+                mqtt_connected = True
+                applog.info("Manual reconnect: MQTT connection re-established")
+                flask.flash("MQTT-Verbindung wird neu aufgebaut ...", "info")
+            else:
+                flask.flash("MQTT-Client nicht initialisiert.", "error")
+        else:
+            if gateway_socket:
+                try:
+                    gateway_socket.close()
+                except Exception:
+                    pass
+                gateway_socket = None
+            applog.info("Manual reconnect: IP gateway connection reset")
+            flask.flash("IP-Gateway-Verbindung wird neu aufgebaut ...", "info")
     except Exception as e:
         applog.error(f"Fehler beim manuellen Reconnect: {e}")
         flask.flash(f"Fehler beim Neuverbinden: {str(e)}", "danger")
@@ -1455,11 +1567,10 @@ def node_discover(nid):
 @app.route('/nodes/<int:nid>/reboot', methods=['POST'])
 def reboot_node(nid):
     """Send reboot command to a node."""
-    global gateway_socket
     try:
-        if gateway_socket is None:
+        if not is_gateway_connected():
             flask.flash(f"Cannot reboot node {nid}: Gateway not connected!", "error")
-            applog.error("Cannot reboot node %d: Gateway socket is None", nid)
+            applog.error("Cannot reboot node %d: gateway disconnected", nid)
             return redirect(url_for('nodes'))
         
         send_reboot_request(nid)
@@ -1468,6 +1579,41 @@ def reboot_node(nid):
         applog.error(f"Error sending reboot to node {nid}: {e}")
         flask.flash(f"Error sending reboot to node {nid}: {str(e)}", "error")
     
+    return redirect(url_for('nodes'))
+
+##----------------------------------------------------------------------------
+
+@app.route('/nodes/delete-selected', methods=['POST'])
+def delete_selected_nodes():
+    """Delete multiple nodes selected in the nodes list."""
+    selected_nodes = request.form.getlist('selected_nodes')
+    if not selected_nodes:
+        flask.flash("No nodes selected.", "warning")
+        return redirect(url_for('nodes'))
+
+    deleted = 0
+    invalid_nodes = []
+    seen_nodes = set()
+
+    for raw_nid in selected_nodes:
+        try:
+            nid = int(raw_nid)
+        except (TypeError, ValueError):
+            invalid_nodes.append(raw_nid)
+            continue
+
+        if nid in seen_nodes:
+            continue
+        seen_nodes.add(nid)
+
+        delete_node(nid)
+        deleted += 1
+
+    if deleted:
+        flask.flash(f"{deleted} node(s) deleted.", "success")
+    if invalid_nodes:
+        flask.flash("Some selected node IDs were invalid and were ignored.", "warning")
+
     return redirect(url_for('nodes'))
 
 
@@ -1612,11 +1758,10 @@ def stream_nodes():
 @app.route('/messages/send', methods=['POST'])
 def send_custom_message():
     """Send a custom message to the MySensors Gateway."""
-    global gateway_socket
     try:
-        if gateway_socket is None:
+        if not is_gateway_connected():
             flask.flash("Cannot send message: Gateway not connected!", "error")
-            applog.error("Cannot send custom message: Gateway socket is None")
+            applog.error("Cannot send custom message: gateway disconnected")
             return redirect(url_for('messages'))
         
         # Get form data
@@ -1779,6 +1924,7 @@ def my_processor():
         days_ago=days_ago,
         months_ago=months_ago,
         get_sensor_type=get_sensor_type,
+        gateway_mode=gateway_mode_string,
         )
 
 #endregion
@@ -1971,12 +2117,31 @@ def send_message_to_gateway(message):
     Args:
         message: Message string in MySensors format (node;child;cmd;ack;type;payload)
     """
-    global gateway_socket, applog
+    global gateway_socket, mqtt_client, mqtt_connected, applog, last_seen_gateway
     try:
-        if gateway_socket:
+        if GATEWAY_MODE == "mqtt":
+            if mqtt_client and mqtt_connected:
+                parts = message.split(';', 5)
+                gateway_id = last_seen_gateway or MQTT_DEFAULT_GATEWAY
+                base_topic = MQTT_PUBLISH_TEMPLATE.format(gateway=gateway_id).rstrip('/')
+                if len(parts) == 6:
+                    nid, cid, cmd, ack, typ, payload = parts
+                    out_topic = f"{base_topic}/{nid}/{cid}/{cmd}/{ack}/{typ}"
+                    out_payload = payload
+                else:
+                    out_topic = base_topic
+                    out_payload = message
+                result = mqtt_client.publish(out_topic, out_payload)
+                if result.rc == mqtt.MQTT_ERR_SUCCESS:
+                    applog.info("Published to MQTT topic %s payload '%s'", out_topic, out_payload)
+                else:
+                    applog.warning("MQTT publish failed rc=%s topic=%s", result.rc, out_topic)
+            else:
+                applog.warning("Cannot send message, MQTT gateway not connected")
+        elif gateway_socket:
             msg = message + "\n"
             gateway_socket.sendall(msg.encode('utf-8'))
-            applog.info("Sent to gateway: %s", message)  # Changed to INFO to always see it
+            applog.info("Sent to gateway: %s", message)
         else:
             applog.warning("Cannot send message, gateway not connected")
     except Exception as e:
@@ -2037,6 +2202,40 @@ def handle_stream_message(node_id, child_id, stream_type, payload):
 
 #endregion
 #############################################################################
+
+def on_connect(client, userdata, flags, rc, properties=None):
+    global mqtt_connected
+    mqtt_connected = (rc == 0)
+    applog.info("MQTT connected with result code %s", rc)
+    if rc == 0:
+        client.subscribe(MQTT_TOPIC_SUB)
+        applog.info("Subscribed to MQTT topic: %s", MQTT_TOPIC_SUB)
+
+
+def on_disconnect(client, userdata, rc, properties=None):
+    global mqtt_connected
+    mqtt_connected = False
+    applog.info("MQTT disconnected with result code %s", rc)
+
+
+def on_message(client, userdata, msg):
+    try:
+        payload = msg.payload.decode("utf-8")
+        process_mqtt_message(msg.topic, payload)
+    except Exception as e:
+        applog.error("Error in MQTT callback: %s", str(e), exc_info=True)
+
+
+def cleanup_mqtt():
+    global mqtt_client, mqtt_connected
+    mqtt_connected = False
+    if mqtt_client:
+        try:
+            mqtt_client.loop_stop()
+            mqtt_client.disconnect()
+        except Exception:
+            pass
+
 
 def gateway_listener_alt():
     """Thread function to listen to MySensors Gateway"""
@@ -2205,6 +2404,12 @@ def gateway_listener():
 def cleanup_gateway():
     global gateway_running
     gateway_running = False
+    cleanup_mqtt()
+    if gateway_socket:
+        try:
+            gateway_socket.close()
+        except Exception:
+            pass
     applog.info("Gateway cleanup initiated")
 
 
@@ -2265,12 +2470,23 @@ def main():
         except Exception as e:
             applog.error("Error loading firmware type %d version %d: %s", fw.fw_type, fw.fw_ver, str(e))
 
-    # Start MySensors Gateway listener thread
-    global gateway_running, gateway_thread
+    global gateway_running, gateway_thread, mqtt_client, mqtt_connected
     gateway_running = True
-    gateway_thread = threading.Thread(target=gateway_listener, daemon=True)
-    gateway_thread.start()
-    applog.info("Listening to MySensors Gateway at %s:%d", GATEWAY_HOST, GATEWAY_PORT)
+
+    if GATEWAY_MODE == "mqtt":
+        mqtt_client = mqtt.Client()
+        mqtt_client.on_connect = on_connect
+        mqtt_client.on_disconnect = on_disconnect
+        mqtt_client.on_message = on_message
+        if MQTT_USERNAME:
+            mqtt_client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+        mqtt_client.connect(MQTT_BROKER, MQTT_PORT, keepalive=30)
+        mqtt_client.loop_start()
+        applog.info("Listening to MQTT gateway at %s:%d topic=%s", MQTT_BROKER, MQTT_PORT, MQTT_TOPIC_SUB)
+    else:
+        gateway_thread = threading.Thread(target=gateway_listener, daemon=True)
+        gateway_thread.start()
+        applog.info("Listening to IP gateway at %s:%d", GATEWAY_HOST, GATEWAY_PORT)
 
     # Cleanup-Handler registrieren
     atexit.register(cleanup_gateway)
@@ -2291,9 +2507,7 @@ def main():
     try:
         app.run(debug=True, use_reloader=False, host='0.0.0.0', port=WEB_PORT)
     finally:
-        gateway_running = False
-        if gateway_socket:
-            gateway_socket.close()
+        cleanup_gateway()
 
 if __name__ == '__main__':
     main()

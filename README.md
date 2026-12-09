@@ -7,6 +7,10 @@
 - dynamische Aktualisierungen der UI (Javascript)
 - Diverse Verbesserungen
 
+sources used:
+- https://github.com/theolind/pymysensors/tree/master/mysensors
+- https://svn.fhem.de/fhem/trunk/fhem/FHEM/00_MYSENSORS.pm
+- https://svn.fhem.de/fhem/trunk/fhem/FHEM/10_MYSENSORS_DEVICE.pm
 
 ---
 Tracker for MySensors messages

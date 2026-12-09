@@ -4,4 +4,4 @@ wtforms
 schedule
 intelhex
 crcmod
-atexit
+paho-mqtt
