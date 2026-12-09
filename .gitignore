@@ -11,3 +11,5 @@
 .dockerignore
 Dockerfile
 docker-compose.yml
+/assets/*
+gateway_config.json
